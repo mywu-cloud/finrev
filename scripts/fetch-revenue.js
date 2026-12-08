@@ -81,48 +81,61 @@ function parseRevenueRows(arr) {
   return months;
 }
 
-async function build(market, stocks) {
+function prepare(market, stocks, targetKey) {
   const cache = loadExisting(market);
   if (!cache.stocks) cache.stocks = {};
-  const target = targetMonth();
-  const ty = Math.floor(target / 100), tm = target % 100;
-  const targetKey = ty + '_' + tm;
-  const now = new Date();
-  const startDate = (now.getFullYear() - 1) + '-01-01';
-
+  if (!cache.checked) cache.checked = {};
   const todo = stocks.filter(function (s) {
     const c = cache.stocks[s.stock_id];
     return !(c && c.months && c.months[targetKey] != null);
-  });
-
+  }).map(function (s) { return { market: market, s: s, last: Date.parse(cache.checked[s.stock_id] || '') || 0 }; });
+  // Least-recently-checked first, so stocks that have not reported yet do
+  // not get re-fetched at the head of every run and starve the rest.
+  todo.sort(function (a, b) { return a.last - b.last; });
   console.log('[' + market + '] total=' + stocks.length + ' todo=' + todo.length + ' targetKey=' + targetKey);
+  return { cache: cache, todo: todo };
+}
 
-  let quotaHit = false;
+// Round-robin merge so TWSE and TPEx share the FinMind quota fairly
+// (previously TWSE ran first and used it all, leaving TPEx empty).
+function interleave(a, b) {
+  const out = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (i < a.length) out.push(a[i]);
+    if (i < b.length) out.push(b[i]);
+  }
+  return out;
+}
+
+async function fetchAll(caches, todo, startDate) {
+  let quotaHit = false, done = 0, filled = { twse: 0, tpex: 0 };
   for (let i = 0; i < todo.length && !quotaHit; i += BATCH) {
     const batch = todo.slice(i, i + BATCH);
-    const results = await Promise.all(batch.map(function (s) {
-      const url = FREV + s.stock_id + '&start_date=' + startDate;
-      return fetchJson(url).catch(function () { return { status: 0, data: [] }; }).then(function (d) { return { s: s, d: d }; });
+    const results = await Promise.all(batch.map(function (t) {
+      const url = FREV + t.s.stock_id + '&start_date=' + startDate;
+      return fetchJson(url).catch(function () { return { status: 0, data: [] }; }).then(function (d) { return { t: t, d: d }; });
     }));
     for (const r of results) {
       if (r.d && r.d.status === 402) { quotaHit = true; break; }
+      done++;
       if (!r.d || r.d.status !== 200) continue;
+      const cache = caches[r.t.market];
+      const sid = r.t.s.stock_id;
+      cache.checked[sid] = new Date().toISOString();
       const months = parseRevenueRows(r.d.data || []);
       if (!Object.keys(months).length) continue;
-      const prev = cache.stocks[r.s.stock_id] || {};
-      cache.stocks[r.s.stock_id] = {
-        name: r.s.stock_name || prev.name || '',
-        industry: r.s.industry_category || prev.industry || '',
+      const prev = cache.stocks[sid] || {};
+      if (months[caches.targetKey] != null && !(prev.months && prev.months[caches.targetKey] != null)) filled[r.t.market]++;
+      cache.stocks[sid] = {
+        name: r.t.s.stock_name || prev.name || '',
+        industry: r.t.s.industry_category || prev.industry || '',
         months: months
       };
     }
-    console.log('[' + market + '] ' + Math.min(i + BATCH, todo.length) + '/' + todo.length + (quotaHit ? ' (quota hit)' : ''));
+    console.log('progress ' + Math.min(i + BATCH, todo.length) + '/' + todo.length + (quotaHit ? ' (quota hit)' : ''));
     if (i + BATCH < todo.length && !quotaHit) await sleep(DELAY_MS);
   }
-
-  cache.updatedAt = new Date().toISOString();
-  cache.targetMonth = { year: ty, month: tm, key: targetKey };
-  return cache;
+  console.log('fetched=' + done + ' newTarget twse=' + filled.twse + ' tpex=' + filled.tpex);
 }
 
 async function main() {
@@ -135,13 +148,25 @@ async function main() {
 
   const { twse, tpex } = await fetchStockList();
   console.log('stock universe: twse=' + twse.length + ' tpex=' + tpex.length);
+  if (!twse.length && !tpex.length) { console.log('Empty stock list (quota?), skipping.'); return; }
 
-  const twseCache = await build('twse', twse);
-  const tpexCache = await build('tpex', tpex);
+  const target = targetMonth();
+  const ty = Math.floor(target / 100), tm = target % 100;
+  const targetKey = ty + '_' + tm;
+  const startDate = (new Date().getFullYear() - 1) + '-01-01';
+
+  const pT = prepare('twse', twse, targetKey);
+  const pO = prepare('tpex', tpex, targetKey);
+  const caches = { twse: pT.cache, tpex: pO.cache, targetKey: targetKey };
+  await fetchAll(caches, interleave(pT.todo, pO.todo), startDate);
 
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(path.join(DATA_DIR, 'revenue-twse.json'), JSON.stringify(twseCache));
-  fs.writeFileSync(path.join(DATA_DIR, 'revenue-tpex.json'), JSON.stringify(tpexCache));
+  for (const m of ['twse', 'tpex']) {
+    const c = caches[m];
+    c.updatedAt = new Date().toISOString();
+    c.targetMonth = { year: ty, month: tm, key: targetKey };
+    fs.writeFileSync(path.join(DATA_DIR, 'revenue-' + m + '.json'), JSON.stringify(c));
+  }
   console.log('Done.');
 }
 
