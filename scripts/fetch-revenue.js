@@ -51,16 +51,20 @@ async function fetchJson(url) {
 async function fetchStockList() {
   const data = await fetchJson(FINFO);
   if (data.status !== 200) return { twse: [], tpex: [] };
-  const seen = {};
-  const twse = [], tpex = [];
-  for (const s of data.data || []) {
+  return pickStocks(data.data || []);
+}
+
+// 轉板的股票會有多筆紀錄，且舊的（興櫃、上櫃）排在前面，例如 LINEPAY 先是 emerging 才是 twse。
+// 必須以日期最新的一筆為準，否則由興櫃轉上市櫃的股票會整檔漏掉。
+function pickStocks(rows) {
+  const latest = {};
+  for (const s of rows) {
     if (!ok4(s.stock_id) || !okName(s.stock_name || '')) continue;
-    if (seen[s.stock_id]) continue;
-    seen[s.stock_id] = true;
-    if (s.type === 'twse') twse.push(s);
-    else if (s.type === 'tpex') tpex.push(s);
+    const cur = latest[s.stock_id];
+    if (!cur || (s.date || '') > (cur.date || '')) latest[s.stock_id] = s;
   }
-  return { twse, tpex };
+  const all = Object.values(latest);
+  return { twse: all.filter(function (s) { return s.type === 'twse'; }), tpex: all.filter(function (s) { return s.type === 'tpex'; }) };
 }
 
 function loadExisting(market) {
@@ -158,6 +162,9 @@ async function main() {
   const pT = prepare('twse', twse, targetKey);
   const pO = prepare('tpex', tpex, targetKey);
   const caches = { twse: pT.cache, tpex: pO.cache, targetKey: targetKey };
+  // 已轉板的股票，從原市場的檔案移除，避免停在舊月份
+  for (const s of twse) delete pO.cache.stocks[s.stock_id];
+  for (const s of tpex) delete pT.cache.stocks[s.stock_id];
   await fetchAll(caches, interleave(pT.todo, pO.todo), startDate);
 
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -172,4 +179,4 @@ async function main() {
 
 if (require.main === module) main().catch(function (e) { console.error(e); process.exit(1); });
 
-module.exports = { FREV, DATA_DIR, BATCH, DELAY_MS, fetchJson, fetchStockList, loadExisting, parseRevenueRows, sleep };
+module.exports = { FREV, DATA_DIR, BATCH, DELAY_MS, fetchJson, fetchStockList, pickStocks, loadExisting, parseRevenueRows, sleep };
