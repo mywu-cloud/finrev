@@ -170,4 +170,6 @@ async function main() {
   console.log('Done.');
 }
 
-main().catch(function (e) { console.error(e); process.exit(1); });
+if (require.main === module) main().catch(function (e) { console.error(e); process.exit(1); });
+
+module.exports = { FREV, DATA_DIR, BATCH, DELAY_MS, fetchJson, fetchStockList, loadExisting, parseRevenueRows, sleep };
